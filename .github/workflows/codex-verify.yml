@@ -21,3 +21,7 @@ jobs:
       - run: npm run test
       - run: npm run build
       - run: node scripts/verify-arcade.mjs
+      - name: Report authored line and branch coverage (non-blocking)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: npm run coverage:report
