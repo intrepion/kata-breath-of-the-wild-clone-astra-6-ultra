@@ -1,8 +1,18 @@
 import { JSDOM } from 'jsdom';
 import { afterEach, expect, test, vi } from 'vitest';
-import { createGameState, serializeSave } from '../../src/game-state';
-import { heightAt } from '../../src/world';
-import { BEACONS, RELICS } from '../../src/layout';
+import * as THREE from 'three';
+import { AdventureAudio } from '../../src/audio';
+import { createHero } from '../../src/characters';
+import {
+  createGameState,
+  serializeSave,
+  jump,
+  nearestInteraction,
+  attack,
+  updatePlayer,
+} from '../../src/game-state';
+import { createWorld, heightAt } from '../../src/world';
+import { BEACONS, ENEMY_SPAWNS, RELICS } from '../../src/layout';
 
 const view = vi.hoisted(() => ({ draw: vi.fn(), ratio: vi.fn(), size: vi.fn(), audio: vi.fn() }));
 vi.mock('three', async (original) => {
@@ -119,7 +129,7 @@ async function journey({ state, denied = false, storageDenied = false, preferenc
         frequency: {},
         connect() {},
         stop() {
-          this.onended?.();
+          queueMicrotask(() => this.onended?.());
         },
         disconnect() {},
         start: view.audio,
@@ -385,4 +395,185 @@ test('blocked storage and unavailable graphics present the documented fallback',
   const w = await journey({ denied: true, storageDenied: true });
   expect(w.text('.error-screen')).toMatch(/needs WebGL 2/i);
   expect(view.draw).not.toHaveBeenCalled();
+});
+
+test('input diagnostics, combat damage feedback, and sound remain consistent during a journey', async () => {
+  const state = createGameState(heightAt);
+  state.apples = 0;
+  Object.assign(state.player, {
+    x: ENEMY_SPAWNS[0].x,
+    z: ENEMY_SPAWNS[0].z,
+    y: heightAt(ENEMY_SPAWNS[0].x, ENEMY_SPAWNS[0].z),
+  });
+  const w = await journey({ state });
+  w.window.dispatchEvent(new w.window.Event('pagehide'));
+  expect(w.save().time).toBe(0);
+  w.key('KeyF');
+  expect(w.text('#toast')).toMatch(/out of apples/i);
+  w.key('KeyJ', { repeat: true });
+  expect(w.player().attackCooldown).toBe(0);
+  w.key('KeyJ');
+  expect(w.player().attackCooldown).toBeGreaterThan(0);
+  w.key('KeyJ', { down: false });
+  w.key('KeyJ');
+  w.tick(58); // Restored saves grant two simulated seconds of invulnerability.
+  await Promise.resolve();
+  expect(w.window.__wildreach.snapshot().enemies[0].hp).toBe(2);
+  expect(w.window.__wildreach.rendering()).toMatchObject({ calls: 1, triangles: 1000 });
+  expect(w.$('#damage-flash').classList.contains('flash')).toBe(true);
+  expect(w.player().health).toBeLessThan(5);
+  expect(view.audio).toHaveBeenCalled();
+  w.key('KeyE');
+  expect(w.text('#toast')).toMatch(/move closer/i);
+});
+
+test('on-screen buttons release sprint and recover when exiting fullscreen is rejected', async () => {
+  const w = await journey({ preferences: { sound: false } });
+  w.click('#begin-button');
+  Object.defineProperty(w.document, 'fullscreenElement', { value: w.document.documentElement });
+  w.document.exitFullscreen = vi.fn().mockRejectedValue(new Error('Denied'));
+  w.click('[data-action="fullscreen"]');
+  await Promise.resolve();
+  expect(w.document.exitFullscreen).toHaveBeenCalledOnce();
+  expect(w.text('#toast')).toMatch(/fullscreen is unavailable/i);
+  w.pointer('#joystick', 'pointerdown', 390, 310);
+  w.pointer('[data-touch="sprint"]', 'pointerdown', 0, 0);
+  w.tick(4);
+  const sprintEnd = w.player();
+  expect(sprintEnd.stamina).toBeLessThan(100);
+  w.pointer('[data-touch="sprint"]', 'pointerup', 0, 0);
+  w.tick(4);
+  expect(w.player().stamina).toBeGreaterThan(sprintEnd.stamina);
+  w.pointer('#joystick', 'pointercancel', 390, 310);
+  expect(w.$('#joystick-knob').style.transform).toBe('');
+  w.window.dispatchEvent(new w.window.Event('pagehide'));
+  expect(w.save().player).toMatchObject({ x: w.player().x, z: w.player().z });
+});
+
+test('disposing an explored world releases each shared resource once and preserves neighboring scene objects', async () => {
+  await journey();
+  const scene = new THREE.Scene();
+  const sibling = new THREE.Object3D();
+  scene.add(sibling);
+  const world = createWorld(scene);
+  const landscape = scene.getObjectByName('Wildreach landscape');
+  const geometry = new THREE.BoxGeometry();
+  const material = new THREE.MeshBasicMaterial();
+  const alternate = new THREE.MeshBasicMaterial();
+  const disposal = [geometry, material, alternate].map((resource) => vi.spyOn(resource, 'dispose'));
+  landscape.add(
+    new THREE.Mesh(geometry, [material, alternate]),
+    new THREE.Mesh(geometry, material),
+  );
+  world.setBeaconActive('unknown', true);
+  world.setRelicCollected('unknown', true);
+  world.dispose();
+  expect(scene.children).toEqual([sibling]);
+  for (const dispose of disposal) expect(dispose).toHaveBeenCalledOnce();
+});
+
+test('folding a deployed glider and rejecting an exhausted jump change only the permitted state', () => {
+  const state = createGameState();
+  state.player.mode = 'gliding';
+  jump(state);
+  expect(state.player.mode).toBe('airborne');
+  expect(state.events.at(-1)?.text).toBe('Glider folded.');
+  state.player.stamina = 0;
+  jump(state);
+  expect(state.player.mode).toBe('airborne');
+  state.player.mode = 'grounded';
+  jump(state);
+  expect(state.player.mode).toBe('grounded');
+  expect(state.player.stamina).toBe(0);
+
+  const enemy = state.enemies[0];
+  state.player.x = enemy.x;
+  state.player.z = enemy.z;
+  attack(state);
+  expect(enemy.hp).toBe(2);
+  expect(enemy.x).toBe(state.player.x);
+  expect(enemy.z).toBe(state.player.z);
+  expect(nearestInteraction(state)).toBeNull();
+});
+
+test('restored geography and noon are rendered correctly before the journey begins', async () => {
+  const state = createGameState(heightAt);
+  state.time = 400;
+  Object.assign(state.player, BEACONS[1], { y: heightAt(BEACONS[1].x, BEACONS[1].z) });
+  const w = await journey({ state, preferences: 1 });
+  w.tick();
+  expect(w.text('#region-name')).toBe('Stillwater Grove');
+  expect(w.text('#world-time')).toBe('12:00 PM');
+  w.key('KeyM');
+  w.tick();
+  expect(w.$('#world-map')).toBeTruthy();
+});
+
+test('rejecting a non-finite timestep cannot move the player or advance the world', () => {
+  const state = createGameState();
+  const before = structuredClone(state);
+  updatePlayer(state, { moveX: 1, moveZ: -1, sprint: true }, Number.NaN, () => 0);
+  expect(state).toEqual(before);
+});
+
+test('paused panels reject world controls, and an unpaired pointer release does not capture input', async () => {
+  const w = await journey();
+  w.click('#begin-button');
+  w.pointer('#world', 'pointermove', 410, 350);
+  w.pointer('#world', 'pointerup', 410, 350);
+  expect(w.captured.size).toBe(0);
+  w.pointer('#world', 'pointerdown', 380, 350, { pointerId: 4 });
+  w.captured.delete(4); // Simulate the browser revoking capture before release.
+  w.pointer('#world', 'pointerup', 420, 350, { pointerId: 4 });
+  expect(w.captured.size).toBe(0);
+  w.key('KeyM');
+  for (const action of ['jump', 'attack', 'interact']) {
+    w.click(`.touch-buttons [data-action="${action}"], #hud button[data-action="${action}"]`);
+  }
+  const before = w.player();
+  w.pointer('#joystick', 'pointerdown', 340, 420, { pointerId: 5 });
+  w.$('#world').dispatchEvent(new w.window.WheelEvent('wheel', { deltaY: 100 }));
+  w.window.dispatchEvent(new w.window.Event('blur'));
+  w.hide(true);
+  w.tick();
+  expect(w.captured.has(5)).toBe(false);
+  expect(w.player()).toEqual(before);
+  expect(w.$('#modal').hidden).toBe(false);
+});
+
+test('climbing animates the actual hero differently from standing and audio can be called before unlock', () => {
+  const audio = new AdventureAudio();
+  expect(() => audio.play('damage')).not.toThrow();
+  const hero = createHero();
+  const pose = () => hero.group.getObjectByProperty('isGroup', true) ?? hero.group;
+  hero.update(1, 0.05, {
+    moving: true,
+    sprinting: false,
+    attacking: false,
+    gliding: false,
+    climbing: true,
+  });
+  const climbing = [];
+  pose().traverse((node) => climbing.push(node.rotation.x));
+  expect(climbing.some((angle) => angle < -1)).toBe(true);
+  hero.update(1.05, 0.05, {
+    moving: false,
+    sprinting: false,
+    attacking: false,
+    gliding: false,
+    climbing: false,
+  });
+  const idle = [];
+  pose().traverse((node) => idle.push(node.rotation.x));
+  expect(idle).not.toEqual(climbing);
+});
+
+test('the wind returns the player to the starting region if no shrine is unlocked', () => {
+  const state = createGameState();
+  const spawn = { x: state.player.x, z: state.player.z };
+  const enemy = state.enemies[0];
+  Object.assign(state.player, { x: enemy.x, z: enemy.z, health: 1 });
+  updatePlayer(state, { moveX: 0, moveZ: 0, sprint: false }, 0.05, () => 0);
+  expect(state.player).toMatchObject({ ...spawn, health: 5 });
+  expect(state.events.at(-1)?.text).toMatch(/discoveries are saved/);
 });
